@@ -12,6 +12,13 @@
   <a href="https://github.com/LoveMu-498/AccountSwitch/releases/tag/v0.6">v0.6 发布说明与校验值</a>
 </p>
 
+<!-- capture-readme-demo -->
+## 账号档案演示
+
+[![演示视频封面](docs/media/accountswitch-demo-preview.png)](https://github.com/user-attachments/assets/6c5292b9-c1bb-41af-afc5-68bf0df1c8e3)
+
+[观看演示](https://github.com/user-attachments/assets/6c5292b9-c1bb-41af-afc5-68bf0df1c8e3) · 用虚构账号展示按地区整理、移除和恢复档案。采用原生账号列表与隔离档案存储；不读取钥匙串，不演示真实 App Store 登录。
+
 ## 什么时候用
 
 比如，你平时用自己的账户更新应用，偶尔需要登录另一个地区的账户下载应用。给两个账号分别设置别名、头像和地区标签，下次就能从窗口或菜单栏选中所需账号。
