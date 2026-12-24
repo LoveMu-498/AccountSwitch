@@ -10,20 +10,21 @@ struct AccountLibrary: View {
     let handoff: AppStoreHandoff
     let isCompact: Bool
     @Binding var showsPreferences: Bool
+    @State private var query = ""
+    @FocusState private var searching: Bool
     @State private var editing: Editing?
     @State private var passwordProfile: AccountProfile?
     @State private var nextPasswordProfile: AccountProfile?
-    @State private var accessibilityTrusted = AppStoreLogin.isTrusted
     @State private var passwordStates: [UUID: PasswordState] = [:]
     @State private var toast: Toast?
     @State private var pendingRemoval: AccountProfile?
-    @State private var pendingSwitch: SwitchRequest?
     @State private var recentlyRemoved: AccountStore.RemovedAccount?
     @State private var showsRemovedAccounts = false
     @State private var hoveringUndo = false
     @FocusState private var undoFocused: Bool
     @State private var revealedCard: UUID?
     @State private var errorMessage: String?
+    @State private var compactContentHeight: CGFloat?
 
     private struct Editing: Identifiable {
         let id = UUID()
@@ -47,14 +48,11 @@ struct AccountLibrary: View {
         let logins: [String]
     }
 
-    private enum SwitchAnchor { case card, retry }
-
-    private struct SwitchRequest {
-        let profile: AccountProfile
-        let anchor: SwitchAnchor
-    }
-
     private var actionsBusy: Bool { handoff.isBusy || authorization.isAuthenticating }
+    private var cardInset: CGFloat { isCompact ? 9 : 14 }
+    private var avatarSize: CGFloat { isCompact ? 29 : 48 }
+    private var identitySpacing: CGFloat { isCompact ? 9 : 12 }
+    private var rowHeight: CGFloat { isCompact ? 66 : 80 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: isCompact ? 10 : 16) {
@@ -66,46 +64,60 @@ struct AccountLibrary: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if !isCompact, let profile = handoff.retryProfile {
-                HStack {
-                    Text(handoff.retryMessage ?? "App Store 已打开。").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("重试切换") { requestSwitch(profile, anchor: .retry) }
-                        .disabled(actionsBusy)
-                        .popover(isPresented: switchBinding(profile, anchor: .retry)) { switchConfirmation(profile) }
-                }
-                .font(.callout)
-            }
             if isCompact { compactFooter }
-            permissionFooter
         }
-        .padding(isCompact ? 14 : 24)
+        .padding(.horizontal, isCompact ? 14 : 20)
+        .padding(.vertical, isCompact ? 14 : 12)
         .frame(width: isCompact ? 366 : nil)
         .frame(maxWidth: isCompact ? nil : 850, maxHeight: isCompact ? nil : .infinity, alignment: .topLeading)
         .frame(maxWidth: isCompact ? nil : .infinity)
         .toolbar {
             if !isCompact {
+                ToolbarItem(placement: .automatic) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("搜索账号或地区", text: $query)
+                            .textFieldStyle(.plain)
+                            .focused($searching)
+                            .onExitCommand { query = ""; searching = false }
+                        if !query.isEmpty {
+                            Button("清除搜索", systemImage: "xmark.circle.fill") { query = "" }
+                                .buttonStyle(.plain)
+                                .labelStyle(.iconOnly)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(width: 164, height: 30)
+                    .background(.quaternary.opacity(0.55), in: Capsule())
+                    .overlay { Capsule().stroke(searching ? Color.accentColor : .clear, lineWidth: 2) }
+                }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if !showsPreferences {
-                        Button("打开 App Store", systemImage: "arrow.up.right.square") { open() }
-                            .help("打开 App Store")
-                            .disabled(actionsBusy)
-                        if !store.removedAccounts.isEmpty { removedAccountsButton }
-                        if store.isLoaded { addButton.help("添加账号") }
-                    }
-                    Button(showsPreferences ? "返回账号" : "设置",
-                           systemImage: showsPreferences ? "chevron.left" : "gearshape") {
-                        showsPreferences.toggle()
-                    }
-                    .help(showsPreferences ? "返回账号" : "设置")
+                    Button("打开 App Store", systemImage: "arrow.up.right.square") { open() }
+                        .help("打开 App Store")
+                        .disabled(actionsBusy)
+                    if !store.removedAccounts.isEmpty { removedAccountsButton }
+                    if store.isLoaded { addButton.help("添加账号") }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("设置", systemImage: "gearshape") { showsPreferences.toggle() }
+                        .help("设置")
+                        .popover(isPresented: $showsPreferences, arrowEdge: .bottom) {
+                            AccountPreferencesView()
+                                .environment(authorization)
+                        }
                 }
             }
         }
+        .onChange(of: query) { revealedCard = nil }
         .overlay(alignment: .bottom) {
             if let toast {
                 feedbackBanner(toast.title) { EmptyView() }
                     .allowsHitTesting(false)
                     .id(toast.id)
+            } else if let result = handoff.feedback, result.isTransient, isCompact || !showsPreferences {
+                feedbackBanner(result.text) { EmptyView() }
+                    .allowsHitTesting(false)
+                    .id(result.id)
             } else if let entry = recentlyRemoved {
                 feedbackBanner("账号已移除", announcement: "账号已移除，可以撤销。") {
                     Button("撤销") { undoRemoval(entry) }
@@ -118,6 +130,10 @@ struct AccountLibrary: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: recentlyRemoved?.id)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: handoff.feedback?.isTransient == true)
+        .onChange(of: handoff.switchingProfileID) {
+            if handoff.switchingProfileID != nil { revealedCard = nil }
+        }
         .task(id: hoveringUndo || undoFocused ? nil : recentlyRemoved?.id) {
             guard !hoveringUndo, !undoFocused, let entry = recentlyRemoved else { return }
             do {
@@ -140,15 +156,15 @@ struct AccountLibrary: View {
             } catch {}
         }
         .task(id: PasswordQuery(revision: store.passwordRevision, identifiers: store.profiles.map(\.id), logins: store.profiles.map(\.login))) {
-            accessibilityTrusted = AppStoreLogin.isTrusted
             await refreshPasswordStates()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            accessibilityTrusted = AppStoreLogin.isTrusted
+            if !authorization.isAuthenticating { authorization.refreshAuthenticationMethod() }
             store.passwordDidChange()
         }
         .sheet(item: $editing, onDismiss: showNextPassword) { request in
             AccountEditor(profile: request.profile, store: store, onRemove: showRemoval) { profile, configurePassword in
+                if !profile.matchesSearch(query) { query = "" }
                 if configurePassword { nextPasswordProfile = profile }
                 else { showToast("账号已保存") }
             }
@@ -207,37 +223,129 @@ struct AccountLibrary: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {
-            accountScroll
+            let visible = store.profiles.filter { profile in
+                profile.matchesSearch(query) || handoff.switchingProfileID == profile.id
+                    || (handoff.target?.id == profile.id && showsSwitchDetails)
+            }
+            if visible.isEmpty {
+                ContentUnavailableView {
+                    Label("没有匹配的账号", systemImage: "magnifyingglass")
+                } actions: {
+                    Button("清除搜索") { query = ""; searching = true }
+                }
+            } else {
+                accountScroll(visible)
+            }
         }
     }
 
-    private var accountScroll: some View {
-        let gap: CGFloat = isCompact ? 6 : 10
-        return ScrollView {
-            LazyVStack(spacing: gap) {
-                ForEach(store.profiles) { profile in
-                    card(profile)
+    private func accountScroll(_ profiles: [AccountProfile]) -> some View {
+        let gap: CGFloat = isCompact ? 6 : 0
+        let initialHeight = CGFloat(store.profiles.count) * (rowHeight + gap) - gap
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: gap) {
+                    ForEach(profiles) { profile in
+                        card(profile)
+                            .overlay(alignment: .bottom) {
+                                if !isCompact, profile.id != profiles.last?.id {
+                                    Divider().padding(.leading, cardInset + avatarSize + identitySpacing)
+                                        .padding(.trailing, cardInset)
+                                }
+                            }
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 5)))
+                    }
+                }
+                .background {
+                    if !isCompact {
+                        RoundedRectangle(cornerRadius: 17).fill(Color(nsColor: .controlBackgroundColor))
+                    }
+                }
+                .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: profiles.map(\.id))
+                .animation(reduceMotion ? nil : switchDetailsAnimation, value: showsSwitchDetails)
+                .animation(reduceMotion ? nil : switchDetailsAnimation, value: handoff.feedback?.id)
+                .onGeometryChange(for: CGFloat.self) { geometry in
+                    ceil(geometry.size.height)
+                } action: { height in
+                    guard isCompact, height > 0 else { return }
+                    compactContentHeight = height
+                }
+            }
+            .defaultScrollAnchor(.top)
+            .onChange(of: handoff.switchingProfileID) {
+                if let id = handoff.switchingProfileID {
+                    withAnimation(reduceMotion ? nil : switchDetailsAnimation) {
+                        proxy.scrollTo(id)
+                    }
+                }
+            }
+            .onChange(of: handoff.stopConfirmationRequested, initial: true) {
+                if !isCompact, handoff.stopConfirmationRequested, let id = handoff.switchingProfileID {
+                    proxy.scrollTo(id, anchor: .center)
                 }
             }
         }
-        .defaultScrollAnchor(.top)
-        .frame(height: isCompact ? min(275, CGFloat(store.profiles.count) * (66 + gap) - gap) : nil)
+        .frame(height: isCompact ? min(275, compactContentHeight ?? initialHeight) : nil)
+        .animation(reduceMotion ? nil : switchDetailsAnimation, value: compactContentHeight)
         .frame(maxHeight: isCompact ? nil : .infinity, alignment: .top)
+    }
+
+    private var switchDetailsAnimation: Animation {
+        .easeOut(duration: showsSwitchDetails ? 0.15 : 0.12)
+    }
+
+    private var showsSwitchDetails: Bool {
+        if let result = handoff.feedback { return !result.isTransient || result.cue == .success }
+        return handoff.switchingProfileID != nil
     }
 
     private func card(_ profile: AccountProfile) -> some View {
         let hasLogin = !profile.normalized.login.isEmpty
         let canRemove = !actionsBusy && !store.isRemoving(profile)
+        let isCurrentAction = authorization.activeAction == .switchAccount(profile.id)
+            || authorization.activeAction == .removeAccount(profile.id)
+            || handoff.switchingProfileID == profile.id
+        let isSwitching = handoff.switchingProfileID == profile.id
+        let hasSwitchDetails = handoff.target?.id == profile.id && showsSwitchDetails
         let surface = RoundedRectangle(cornerRadius: isCompact ? 12 : 17)
         let shortcuts: [SwipeCardAction] = [
             .init(title: "编辑", icon: "pencil", color: .gray, action: { edit(profile) })
         ] + (hasLogin ? [.init(title: "密码", icon: "key", color: .blue, action: { passwordProfile = profile })] : [])
         return AccountSwipeCard(id: profile.id, revealedCard: $revealedCard,
-                                copy: hasLogin ? { copy(profile) } : nil,
+                                copy: hasLogin && !isSwitching ? { copy(profile) } : nil,
                                 shortcuts: canRemove ? shortcuts : [],
                                 remove: canRemove ? { pendingRemoval = profile } : nil) {
-            row(profile)
-                .background(.quaternary.opacity(0.34), in: surface)
+            VStack(spacing: 0) {
+                row(profile)
+                if hasSwitchDetails {
+                    SwitchStepper(handoff: handoff)
+                        .padding(.horizontal, cardInset)
+                        .padding(.bottom, 9)
+                    if handoff.feedback?.isTransient == false {
+                        AppStoreSwitchDetails(handoff: handoff, profile: profile, openAppStore: open)
+                            .id(handoff.feedback?.id)
+                            .padding(.leading, cardInset + avatarSize + identitySpacing - AppStoreSwitchDetails.iconInset)
+                            .padding(.trailing, cardInset)
+                            .padding(.bottom, isCompact ? 10 : 13)
+                            .transition(reduceMotion ? .identity : .asymmetric(
+                                insertion: .opacity.animation(.easeOut(duration: 0.15)),
+                                removal: .opacity.animation(.easeOut(duration: 0.12))
+                            ))
+                    }
+                }
+            }
+                .background {
+                    if isCompact {
+                        surface.fill(.quaternary.opacity(0.34))
+                    } else if isCurrentAction {
+                        surface.fill(Color.accentColor.opacity(0.06))
+                    }
+                }
+                .overlay {
+                    surface.strokeBorder(Color.accentColor.opacity(isCurrentAction ? 0.62 : 0))
+                        .allowsHitTesting(false)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isCurrentAction)
+                }
         }
         .clipShape(surface)
         .contentShape(.interaction, surface)
@@ -247,7 +355,8 @@ struct AccountLibrary: View {
         ), attachmentAnchor: .point(UnitPoint(x: 0.88, y: 0.5))) {
             ActionConfirmation(title: "移除账号？",
                                message: "「\(profile.displayName)」将移到「最近移除」，可恢复账号和密码。",
-                               actionTitle: "移除", destructive: true) { remove(profile) }
+                               actionTitle: verifyActions ? "验证并移除" : "移除", destructive: true,
+                               verificationIcon: verifyActions ? authorization.verificationIcon : nil) { remove(profile) }
         }
         .contextMenu {
             if hasLogin {
@@ -286,22 +395,6 @@ struct AccountLibrary: View {
             .help("最近移除")
     }
 
-    @ViewBuilder private var permissionFooter: some View {
-        if !accessibilityTrusted {
-            HStack(spacing: 6) {
-                Label("未授权辅助功能，自动切换不可用", systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.secondary)
-                Button("授权辅助功能…") {
-                    AppStoreLogin.requestAccessibility()
-                    accessibilityTrusted = AppStoreLogin.isTrusted
-                }
-                .buttonStyle(.link)
-                Spacer(minLength: 0)
-            }
-            .font(.caption2)
-        }
-    }
-
     private var addButton: some View {
         Button("添加账号", systemImage: "plus") { edit(nil) }
             .buttonStyle(.borderedProminent)
@@ -312,7 +405,9 @@ struct AccountLibrary: View {
     private func row(_ profile: AccountProfile) -> some View {
         let hasLogin = !profile.normalized.login.isEmpty
         let copied = toast?.copiedID == profile.id
+        let isSwitching = handoff.switchingProfileID == profile.id
         let status = passwordStates[profile.id].flatMap { $0.login == profile.login ? $0.status : nil }
+        let canSwitch = hasLogin && status == .saved
         let action: String = switch status {
         case .saved: "切换"
         case .missing: "设置密码"
@@ -320,23 +415,20 @@ struct AccountLibrary: View {
         case .none: "管理密码"
         }
         return HStack(spacing: isCompact ? 7 : 10) {
-            if isCompact {
-                Button {
-                    if hasLogin && status == .saved { requestSwitch(profile) } else { showManager() }
-                } label: {
+            if isCompact, !isSwitching, !canSwitch {
+                Button { showManager() } label: {
                     HStack(spacing: 7) {
                         identity(profile)
                         Spacer(minLength: 5)
-                        Image(systemName: status == .saved ? "arrow.left.arrow.right" : "pencil")
+                        Image(systemName: "pencil")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint(status == .saved ? "填写并尝试登录所选账号" : "打开账号管理")
-                .disabled(actionsBusy || (status == .saved && !accessibilityTrusted))
-                .popover(isPresented: switchBinding(profile, anchor: .card)) { switchConfirmation(profile) }
+                .accessibilityHint("打开账号管理")
+                .disabled(actionsBusy)
             } else {
                 identity(profile)
                 Spacer(minLength: 14)
@@ -360,39 +452,57 @@ struct AccountLibrary: View {
                         .accessibilityHint(Text(profile.displayName))
                         .disabled(actionsBusy)
                 }
-                Button(hasLogin ? action : "补全账号", systemImage: hasLogin ? (status == .saved ? "arrow.left.arrow.right" : "key") : "pencil") {
-                    if !hasLogin { edit(profile) }
-                    else if status == .saved { requestSwitch(profile) }
-                    else { passwordProfile = profile }
+            }
+            if isSwitching || canSwitch {
+                AppStoreSwitchButton(handoff: handoff, profile: profile, isCompact: isCompact, actionsBusy: actionsBusy) {
+                    requestSwitch(profile)
                 }
-                .disabled(actionsBusy || (status == .saved && !accessibilityTrusted))
+            } else if !isCompact {
+                Button(hasLogin ? action : "补全账号", systemImage: hasLogin ? "key" : "pencil") {
+                    if hasLogin { passwordProfile = profile } else { edit(profile) }
+                }
+                .disabled(actionsBusy)
                 .accessibilityHint(Text(profile.displayName))
-                .popover(isPresented: switchBinding(profile, anchor: .card)) { switchConfirmation(profile) }
             }
         }
-        .padding(.horizontal, isCompact ? 9 : 14)
+        .padding(.horizontal, cardInset)
         .padding(.vertical, isCompact ? 5 : 10)
-        .frame(minHeight: isCompact ? 66 : 76)
+        .frame(minHeight: rowHeight)
         .disabled(store.isRemoving(profile))
+    }
+
+    private struct RecentSelectionStyle: LabelStyle {
+        let compact: Bool
+
+        func makeBody(configuration: Configuration) -> some View {
+            HStack(spacing: 3) {
+                configuration.icon
+                if !compact { configuration.title }
+            }
+            .fixedSize()
+        }
     }
 
     private func identity(_ profile: AccountProfile) -> some View {
         let recent = store.lastSelectedID == profile.id
         let login = profile.normalized.login
-        return HStack(spacing: isCompact ? 9 : 12) {
-            AccountAvatar(profile: profile, size: isCompact ? 29 : 42)
+        return HStack(spacing: identitySpacing) {
+            AccountAvatar(profile: profile, size: avatarSize)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
                     Text(profile.name)
-                        .font(isCompact ? .callout.weight(.semibold) : .body.weight(.semibold))
+                        .font(isCompact ? .callout.weight(.semibold) : .title3.weight(.semibold))
                         .lineLimit(1)
                     if recent {
-                        Image(systemName: "clock.arrow.circlepath")
+                        Label("最近选择", systemImage: "clock.arrow.circlepath")
+                            .labelStyle(RecentSelectionStyle(compact: isCompact))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .accessibilityLabel("最近选择")
+                            .transition(reduceMotion ? .identity : .scale(scale: 0.75).combined(with: .opacity))
                     }
                 }
+                .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: recent)
                 HStack(spacing: 9) {
                     if !profile.region.isEmpty {
                         HStack(spacing: 4) {
@@ -410,15 +520,22 @@ struct AccountLibrary: View {
                             .lineLimit(1)
                     }
                 }
-                .font(.caption)
+                .font(isCompact ? .caption : .callout)
                 .foregroundStyle(.secondary)
-                if !login.isEmpty {
+                if authorization.activeAction == .removeAccount(profile.id) {
+                    AccountActionLabel(title: "等待验证以移除账号", icon: authorization.verificationIcon, isWorking: true)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .transition(reduceMotion ? .identity : .opacity)
+                } else if !login.isEmpty {
                     passwordLabel(profile)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18),
+                       value: authorization.activeAction == .removeAccount(profile.id))
             .accessibilityElement(children: .combine)
         }
     }
@@ -428,6 +545,7 @@ struct AccountLibrary: View {
             Label(title, systemImage: icon)
                 .labelStyle(.iconOnly)
                 .frame(width: 28, height: 28)
+                .background(.quaternary.opacity(!isCompact && icon == "pencil" ? 0.6 : 0), in: Circle())
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -479,72 +597,33 @@ struct AccountLibrary: View {
         }
     }
 
-    private func requestSwitch(_ profile: AccountProfile, anchor: SwitchAnchor = .card) {
+    private func requestSwitch(_ profile: AccountProfile) {
         guard !actionsBusy else { return }
-        if verifyActions {
-            approveSwitch(profile)
-        } else {
-            pendingSwitch = SwitchRequest(profile: profile, anchor: anchor)
-        }
-    }
-
-    private func switchBinding(_ profile: AccountProfile, anchor: SwitchAnchor) -> Binding<Bool> {
-        Binding(
-            get: { pendingSwitch?.profile.id == profile.id && pendingSwitch?.anchor == anchor },
-            set: {
-                if !$0, pendingSwitch?.profile.id == profile.id, pendingSwitch?.anchor == anchor { pendingSwitch = nil }
-            }
-        )
-    }
-
-    private func switchConfirmation(_ profile: AccountProfile) -> some View {
-        ActionConfirmation(title: "切换到「\(profile.displayName)」？",
-                           message: "如果 App Store 已登录，将先退出当前账号。",
-                           actionTitle: "切换") { approveSwitch(profile) }
-    }
-
-    private func approveSwitch(_ profile: AccountProfile) {
-        guard !actionsBusy else { return }
-        Task {
-            do {
-                guard try await authorization.verify("切换到「\(profile.displayName)」。如果 App Store 已登录，将先退出当前账号。")
-                else { return }
-                open(profile)
-            } catch {
-                errorMessage = (error as? LocalizedError)?.errorDescription ?? "此 Mac 暂时无法验证身份。"
-            }
-        }
-    }
-
-    private func open(_ profile: AccountProfile? = nil) {
-        guard !handoff.isBusy else { return }
-        let current = profile.flatMap { requested in store.profiles.first(where: { $0.id == requested.id }) }
-        if let profile, current?.login != profile.login {
-            handoff.retryProfile = nil
-            errorMessage = "账号档案已更改，请重新选择要切换的账号。"
-            return
-        }
         errorMessage = nil
         toast = nil
-        handoff.retryProfile = nil
+        handoff.startSwitch(profile, releaseVerification: { [weak authorization] in
+            authorization?.releaseSwitchVerification(for: profile.id)
+        }) { [weak handoff, store, authorization] progress in
+            guard let handoff else { throw CancellationError() }
+            guard store.profiles.contains(where: { $0.id == profile.id && $0.login == profile.login })
+            else { throw AccountStore.ValidationError.changedAccount }
+            guard let approval = try await authorization.approvePasswordAction(.switchAccount(profile.id),
+                reason: "切换 App Store 到「\(profile.displayName)」。")
+            else { throw CancellationError() }
+            let outcome = try await handoff.switchTo(profile, approval: approval, progress: progress)
+            try Task.checkCancellation()
+            try store.select(profile)
+            return outcome
+        }
+    }
+
+    private func open() {
+        guard !handoff.isBusy else { return }
+        errorMessage = nil
+        toast = nil
         Task {
             do {
-                try await handoff.perform {
-                    if let current {
-                        try await handoff.switchTo(current, allowSignOut: true)
-                        try store.select(current)
-                    } else {
-                        try await handoff.open()
-                    }
-                }
-            } catch AppStoreLogin.Failure.accessibility {
-                accessibilityTrusted = false
-            } catch let failure as AppStoreLogin.Failure where failure.canRetryFromManager {
-                handoff.retryMessage = failure.errorDescription
-                handoff.retryProfile = profile
-                showManager()
-            } catch AccountPasswordVault.Failure.missing {
-                errorMessage = "未保存密码，无法自动登录。请保存密码，或手动登录 App Store。"
+                try await handoff.open()
             } catch {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? "无法完成操作，请重试。"
             }
@@ -571,7 +650,8 @@ struct AccountLibrary: View {
         guard !actionsBusy else { return }
         Task {
             do {
-                guard try await authorization.verify("将「\(profile.displayName)」移到最近移除。") else { return }
+                guard try await authorization.verify(.removeAccount(profile.id),
+                    reason: "将「\(profile.displayName)」移到最近移除。") else { return }
                 if try store.remove(profile) { showRemoval(profile) }
             } catch {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? "无法移除账号，请重试。"
@@ -582,7 +662,6 @@ struct AccountLibrary: View {
     private func showRemoval(_ profile: AccountProfile) {
         errorMessage = nil
         toast = nil
-        if handoff.retryProfile?.id == profile.id { handoff.retryProfile = nil }
         hoveringUndo = false
         recentlyRemoved = store.removedAccounts.first { $0.id == profile.id }
     }

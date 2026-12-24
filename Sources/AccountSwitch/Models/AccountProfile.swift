@@ -5,11 +5,19 @@ struct AccountProfile: Codable, Identifiable, Sendable {
     var name = ""
     var region = ""
     var regionCode: String?
+    var surgePolicy: String?
     var login = ""
     var avatarData: Data?
     var avatarEmoji: String?
 
     var canSave: Bool { !normalized.name.isEmpty && !normalized.login.isEmpty }
+
+    func matchesSearch(_ query: String) -> Bool {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty || [name, login, region, regionCode ?? ""].contains {
+            $0.localizedStandardContains(term)
+        }
+    }
 
     var displayName: String {
         region.isEmpty ? name : "\(name)（\(region)）"
@@ -20,6 +28,8 @@ struct AccountProfile: Codable, Identifiable, Sendable {
         profile.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.region = region.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.login = login.trimmingCharacters(in: .whitespacesAndNewlines)
+        profile.surgePolicy = surgePolicy?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if profile.surgePolicy?.isEmpty == true { profile.surgePolicy = nil }
         return profile
     }
 

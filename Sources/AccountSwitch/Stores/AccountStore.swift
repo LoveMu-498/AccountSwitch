@@ -130,7 +130,7 @@ final class AccountStore {
 
     func permanentlyRemove(
         _ entry: RemovedAccount,
-        removePassword: @MainActor (AccountProfile) async throws -> Void = AccountStore.removeSavedPassword
+        removePassword: @MainActor (AccountProfile) async throws -> Void
     ) async throws {
         guard let stored = removedAccounts.first(where: { $0.id == entry.id }),
               removingIDs.insert(entry.id).inserted else { return }
@@ -156,10 +156,6 @@ final class AccountStore {
         } catch {
             throw DeletionError.cannotFinish
         }
-    }
-
-    private static func removeSavedPassword(_ profile: AccountProfile) async throws {
-        try await AccountPasswordVault.shared.remove(for: profile)
     }
 
     func editPassword(for profile: AccountProfile, _ update: () async throws -> Void) async throws {

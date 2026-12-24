@@ -4,13 +4,35 @@ import Foundation
 import OSLog
 
 enum AppStoreLogin {
+    enum Stage: Sendable {
+        case checkingAccess, waitingForSignOut(String?), signingOut, checkingConnection, openingSignIn
+        case fillingAccount, fillingPassword, waitingForApple, waitingForVerification
+
+        var shortTitle: String {
+            switch self {
+            case .checkingAccess: "正在检查 App Store…"
+            case .waitingForSignOut(let login): login == nil ? "等待核对当前账号" : "等待确认退出"
+            case .signingOut: "正在退出当前账号…"
+            case .checkingConnection: "正在检查 Apple 认证线路…"
+            case .openingSignIn: "正在打开登录窗口…"
+            case .fillingAccount: "正在填写账号…"
+            case .fillingPassword: "正在填写密码…"
+            case .waitingForApple: "正在等待登录结果…"
+            case .waitingForVerification: "请在 App Store 完成双重认证"
+            }
+        }
+    }
+
+    enum Outcome: Sendable { case alreadySignedIn, signedIn }
+
     enum Failure: LocalizedError {
         case accessibility
         case signInUnavailable
         case notReady
         case storeWelcome
-        case signedIn
-        case signOutDidNotSettle
+        case waitingForSignOut
+        case signOutUnavailable
+        case manualSignIn
         case unsupportedForm
         case differentAccountAtPasswordStep
         case existingInput
@@ -21,9 +43,9 @@ enum AppStoreLogin {
         case submissionUnknown
         case passwordCleanupUnconfirmed(String)
 
-        var canRetryFromManager: Bool {
+        var canRetry: Bool {
             switch self {
-            case .notReady, .signInUnavailable, .storeWelcome, .signOutDidNotSettle: true
+            case .notReady, .signInUnavailable, .storeWelcome, .waitingForSignOut, .signOutUnavailable: true
             default: false
             }
         }
@@ -31,17 +53,23 @@ enum AppStoreLogin {
         var errorDescription: String? {
             switch self {
             case .accessibility:
-                "自动填写需要辅助功能授权。"
+                if #available(macOS 27.3, *) {
+                    "系统未允许 AccountSwitch 控制 App Store。请在「隐私与安全性」中为 AccountSwitch 检查 App Store 的单独授权，然后重试。"
+                } else {
+                    "系统未允许 AccountSwitch 控制 App Store。请在「隐私与安全性」的「辅助功能」中检查授权，然后重试。"
+                }
             case .signInUnavailable:
                 "App Store 已打开，但登录窗口还不可用。请在 App Store 关闭其他弹窗，或打开「登录」，然后重试。"
             case .notReady:
-                "App Store 已打开。请确认它的窗口已显示，然后点「重试切换」。"
+                "请确认 App Store 的窗口已打开，然后重试。"
             case .storeWelcome:
                 "App Store 正在显示欢迎页面。请在 App Store 中处理后再重试。"
-            case .signedIn:
-                "App Store 当前已登录。"
-            case .signOutDidNotSettle:
-                "App Store 尚未完成退出登录。请检查当前登录状态，再切换账号。"
+            case .waitingForSignOut:
+                "等待退出登录超时。请在 App Store 核对当前账号，需要换号时可重试。"
+            case .signOutUnavailable:
+                "无法确认当前账号仍可退出。请在 App Store 核对账号后重试。"
+            case .manualSignIn:
+                "App Store 已显示登录窗口，自动填写不可用。请在 App Store 输入所选账号和密码。"
             case .unsupportedForm:
                 "无法识别当前 App Store 弹窗的登录结构。请在 App Store 中继续。"
             case .differentAccountAtPasswordStep:
@@ -57,7 +85,7 @@ enum AppStoreLogin {
             case .verificationRequired:
                 "请在 App Store 中完成双重认证。"
             case .stillSignedOut:
-                "登录请求已提交，App Store 仍显示未登录。请在 App Store 中查看结果。"
+                "App Store 仍显示未登录。请在 App Store 中查看结果。"
             case .submissionUnknown:
                 "尚未确认 App Store 的登录结果，请在 App Store 中查看。"
             case .passwordCleanupUnconfirmed(let message):
@@ -66,55 +94,78 @@ enum AppStoreLogin {
         }
     }
 
-    static func requestAccessibility() {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    }
-
-    static var isTrusted: Bool { AXIsProcessTrusted() }
-
     private static let logger = Logger(subsystem: "org.accountswitch.AccountSwitch", category: "AppStoreLogin")
 
-    static func submit(pid: pid_t, profile: AccountProfile, allowSignOut: Bool) async throws {
-        guard isTrusted else { throw Failure.accessibility }
+    static func submit(pid: pid_t, profile: AccountProfile, approval: AccountAuthorization.PasswordApproval,
+                       bringStoreForward: @MainActor @Sendable () async throws -> Void,
+                       consumeSignOutConfirmation: @MainActor @Sendable () -> Bool,
+                       prepareConnection: @Sendable () async throws -> Bool = { false },
+                       update: @MainActor @Sendable (Stage) -> Void) async throws -> Outcome {
+        try Task.checkCancellation()
         let app = Element(AXUIElementCreateApplication(pid))
         _ = AXUIElementSetMessagingTimeout(app.raw, 0.5)
-        logger.notice("Finding App Store sign-in form")
-        let initial = try await discoverForm(in: app, allowSignOut: allowSignOut)
+        logger.notice("Reading the App Store session")
+        var entry = try await waitForEntry(in: app, bringStoreForward: bringStoreForward)
+        if case .signedIn(let existingLogin) = entry {
+            let currentLogin = if let existingLogin { existingLogin } else { try await readSignedInIdentifier(in: app) }
+            entry = .signedIn(currentLogin)
+            if !entry.isSignedIn(as: profile.login) {
+                entry = try await waitForSessionChange(in: app, currentLogin: currentLogin, target: profile.login,
+                                                       bringStoreForward: bringStoreForward,
+                                                       consumeConfirmation: consumeSignOutConfirmation, update: update)
+            }
+        }
+        if entry.isSignedIn(as: profile.login) {
+            logger.notice("App Store is already signed in to the selected account")
+            return .alreadySignedIn
+        }
+        if case .welcome = entry { throw Failure.storeWelcome }
+        if profile.surgePolicy != nil { await update(.checkingConnection) }
+        let usingFallback = try await prepareConnection()
+        try Task.checkCancellation()
+        let initial = try await openForm(for: entry, in: app, bringStoreForward: bringStoreForward, update: update)
         guard initial.purpose.acceptsCredentials else { throw Failure.unsupportedForm }
-        let secret = try await AccountPasswordVault.shared.password(for: profile)
+        try await bringStoreForward()
+        try Task.checkCancellation()
+        let secret = try await AccountPasswordVault.shared.password(for: profile, approval: approval)
         try Task.checkCancellation()
 
         guard let current = form(in: app), current.sheet == initial.sheet, current.purpose.acceptsCredentials
         else { throw Failure.unexpectedStep }
 
         if current.password == nil {
+            await update(.fillingAccount)
             let accountStep = try await prepareAccount(profile.login, in: current, app: app)
-            guard accountStep.primary.press() == .success else { throw Failure.unexpectedStep }
+            let result = try accountStep.primary.press()
+            guard result == .success || result == .cannotComplete else { throw Failure.unexpectedStep }
             logger.notice("Submitted the account identifier")
         } else if current.login.text(kAXValueAttribute) != profile.login {
             throw Failure.differentAccountAtPasswordStep
         }
 
-        guard let passwordStep = try await waitForForm(in: app, matching: {
+        guard let passwordStep = try await waitForForm(in: app, timeout: .seconds(16), matching: {
             $0.window == current.window && $0.purpose.acceptsCredentials &&
                 $0.password != nil && $0.login.text(kAXValueAttribute) == profile.login
         }), let field = passwordStep.password
         else { throw Failure.unexpectedStep }
         logger.notice("Verified password step for the selected account")
+        await update(.fillingPassword)
         guard passwordStep.primary.enabled == false,
               field.text(kAXValueAttribute)?.isEmpty != false else { throw Failure.existingInput }
         try Task.checkCancellation()
-        guard field.setValue(""), let cleared = form(in: app),
+        guard try field.setValue(""), let cleared = form(in: app),
               cleared.matches(passwordStep, account: profile.login),
               cleared.primary.enabled == false,
               field.text(kAXValueAttribute)?.isEmpty != false
         else { throw Failure.unexpectedStep }
 
         let inputBeforeFill = inputEventCount
-        var didWritePassword = false
+        var passwordWrite: AXError?
+        var didSendRequest = false
         do {
-            guard field.setValue(secret) else { throw Failure.unexpectedStep }
-            didWritePassword = true
+            let write = try field.writePassword(secret)
+            guard write == .success || write == .cannotComplete else { throw Failure.unexpectedStep }
+            passwordWrite = write
             guard let ready = try await waitForForm(in: app, matching: {
                 $0.matches(passwordStep, account: profile.login) && $0.primary.enabled == true
             })
@@ -124,32 +175,50 @@ enum AppStoreLogin {
             guard value == .autofilled || ((value == .matchingMask || value == .unreadable) && inputUnchanged)
             else { throw Failure.unexpectedStep }
             try Task.checkCancellation()
-            guard ready.primary.press() == .success else { throw Failure.submissionUnknown }
-            logger.notice("Submitted the password once")
-            try await observeLoginResult(in: app, submitted: ready, account: profile.login)
+            let result = try ready.primary.press()
+            didSendRequest = result == .success || result == .cannotComplete
+            if didSendRequest { await update(.waitingForApple) }
+            guard didSendRequest else { throw Failure.submissionUnknown }
+            logger.notice("Sent one password submission action")
+            try await observeLoginResult(in: app, submitted: ready, account: profile.login,
+                                         usingFallback: usingFallback, update: update)
         } catch {
-            if didWritePassword, let latest = form(in: app), latest.matches(passwordStep, account: profile.login) {
-                let value = passwordFieldValue(field.text(kAXValueAttribute), written: secret)
+            // A successful or indeterminate submission belongs to App Store. Stopping
+            // observation must not touch the form while Apple may still be using it.
+            if let passwordWrite, !didSendRequest || !Task.isCancelled {
+                let sameForm = form(in: app)?.matches(passwordStep, account: profile.login) == true
+                let value = sameForm ? passwordFieldValue(field.text(kAXValueAttribute), written: secret) : .unreadable
                 let inputUnchanged = inputBeforeFill != nil && inputBeforeFill == inputEventCount
-                switch value {
-                case .empty, .changed:
-                    break
-                case _ where canClearPassword(value, inputUnchanged: inputUnchanged) && field.setValue(""):
-                    break
-                case .autofilled, .matchingMask, .differentLengthMask, .unreadable:
-                    throw Failure.passwordCleanupUnconfirmed(error.localizedDescription)
+                if !didSendRequest || sameForm, !finishPasswordCleanup(
+                    sameForm: sameForm, value: value, inputUnchanged: inputUnchanged,
+                    writeUnconfirmed: passwordWrite == .cannotComplete,
+                    clearAndConfirm: {
+                        // Revalidate the matching form and ownership immediately before the
+                        // only AX write allowed to proceed after cancellation.
+                        let cleared = try? field.clearPasswordAfterFailure {
+                            form(in: app)?.matches(passwordStep, account: profile.login) == true &&
+                                canClearPassword(
+                                    passwordFieldValue(field.text(kAXValueAttribute), written: secret),
+                                    inputUnchanged: inputBeforeFill != nil && inputBeforeFill == inputEventCount
+                                )
+                        }
+                        return cleared == true && field.text(kAXValueAttribute)?.isEmpty == true
+                    }) {
+                    let message = Task.isCancelled ? "已停止切换。" : error.localizedDescription
+                    throw Failure.passwordCleanupUnconfirmed(message)
                 }
             }
             throw error
         }
         logger.notice("App Store reported a signed-in session")
+        return .signedIn
     }
 
     private static func prepareAccount(_ account: String, in current: Form, app: Element) async throws -> Form {
         try Task.checkCancellation()
-        guard current.login.setValue(""), let cleared = form(in: app),
+        guard try current.login.setValue(""), let cleared = form(in: app),
               cleared.hasSameFields(as: current), cleared.login.text(kAXValueAttribute)?.isEmpty != false,
-              cleared.login.setValue(account),
+              try cleared.login.setValue(account),
               let ready = try await waitForForm(in: app, matching: {
                   $0.matches(current, account: account) && $0.primary.enabled == true
               })
@@ -174,21 +243,42 @@ enum AppStoreLogin {
         value == .autofilled || (value == .matchingMask && inputUnchanged)
     }
 
+    static func finishPasswordCleanup(sameForm: Bool, value: PasswordFieldValue,
+                                      inputUnchanged: Bool, writeUnconfirmed: Bool = false,
+                                      clearAndConfirm: () -> Bool) -> Bool {
+        guard sameForm else { return false }
+        switch value {
+        case .empty, .changed:
+            // A write that timed out might still arrive after this read.
+            return !writeUnconfirmed
+        default:
+            return canClearPassword(value, inputUnchanged: inputUnchanged) && clearAndConfirm()
+        }
+    }
+
     private static var inputEventCount: UInt32? {
         // Quartz uses UInt32.max for its aggregate input-event counter.
         guard let anyInput = CGEventType(rawValue: UInt32.max) else { return nil }
         return CGEventSource.counterForEventType(.combinedSessionState, eventType: anyInput)
     }
 
-    private static func observeLoginResult(in app: Element, submitted: Form, account: String) async throws {
+    private static func observeLoginResult(in app: Element, submitted: Form, account: String,
+                                           usingFallback: Bool, update: @MainActor @Sendable (Stage) -> Void) async throws {
         let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(10)
+        var deadline = clock.now + .seconds(45)
+        var verificationObserved = false
         var resultChanged = submitted.failure == nil
         repeat {
             try Task.checkCancellation()
-            let sheets = app.elements(kAXWindowsAttribute).flatMap { $0.nestedSheets(depth: 4) }
-            if sheets.contains(where: { hasVerificationPrompt($0) }) { throw Failure.verificationRequired }
-            if let current = form(in: app) {
+            let sheets = try app.windows().flatMap { $0.nestedSheets(depth: 4) }
+            if sheets.contains(where: { hasVerificationPrompt($0) }) {
+                guard usingFallback else { throw Failure.verificationRequired }
+                if !verificationObserved {
+                    deadline = clock.now + .seconds(90)
+                    verificationObserved = true
+                    await update(.waitingForVerification)
+                }
+            } else if let current = form(in: app) {
                 if current.window == submitted.window, current.login.text(kAXValueAttribute) == account {
                     if let failure = current.failure, resultChanged || current.primary.enabled == false {
                         logger.notice("App Store reported an authentication error")
@@ -203,124 +293,234 @@ enum AppStoreLogin {
             try await Task.sleep(for: .milliseconds(200))
         } while clock.now < deadline
 
+        if verificationObserved { throw Failure.verificationRequired }
         if storeMenuAction(in: app, titles: signInTitles) != nil { throw Failure.stillSignedOut }
         throw Failure.submissionUnknown
     }
 
-    private static func discoverForm(in app: Element, allowSignOut: Bool) async throws -> Form {
-        guard let entry = try await waitFor(timeout: .seconds(12), { discoverEntry(in: app) }) else {
+    private static func waitForEntry(in app: Element,
+                                     bringStoreForward: @MainActor @Sendable () async throws -> Void) async throws -> Entry {
+        if let entry = try await waitFor(timeout: .seconds(3), { try discoverEntry(in: app) }) { return entry }
+        // On a cold launch the storefront and menu may not be published until the app is active.
+        try await bringStoreForward()
+        guard let entry = try await waitFor(timeout: .seconds(12), { try discoverEntry(in: app) }) else {
             logger.notice("Timed out waiting for an App Store sign-in entry")
-            throw hasOpenWindow(in: app) ? Failure.signInUnavailable : Failure.notReady
+            let windows = openWindows(try app.windows())
+            if windows.isEmpty { throw Failure.notReady }
+            if windows.contains(where: { !$0.sheets.isEmpty }),
+               storeMenuItem(in: app, titles: signInTitles) != nil { throw Failure.manualSignIn }
+            throw Failure.signInUnavailable
         }
+        return entry
+    }
 
+    private static func openForm(for entry: Entry, in app: Element,
+                                 bringStoreForward: @MainActor @Sendable () async throws -> Void,
+                                 update: @MainActor @Sendable (Stage) -> Void) async throws -> Form {
         switch entry {
-        case .signedIn(let signOut):
-            guard allowSignOut else { throw Failure.signedIn }
-            let sheets = app.elements(kAXWindowsAttribute).flatMap(\.sheets)
-            guard sheets.isEmpty, signOut.press() == .success else { throw Failure.signOutDidNotSettle }
-            logger.notice("Requested App Store sign-out")
-            try await waitForSignedOut(in: app)
-            logger.notice("Verified a stable signed-out state")
-            if let existing = form(in: app) { return existing }
-            guard let signIn = signInEntry(in: app) else { throw Failure.signInUnavailable }
-            return try await openSignIn(signIn, in: app)
+        case .signedIn:
+            throw Failure.waitingForSignOut
         case .form(let existing):
             return existing
-        case .signIn(let action):
-            return try await openSignIn(action, in: app)
+        case .signIn:
+            await update(.openingSignIn)
+            try await bringStoreForward()
+            try raiseStorefront(in: app)
+            if let existing = form(in: app), storeMenuItem(in: app, titles: signOutTitles) == nil {
+                return existing
+            }
+            guard let action = try await waitFor(timeout: .seconds(5), {
+                guard storeMenuItem(in: app, titles: signOutTitles) == nil else { throw Failure.signInUnavailable }
+                return signInEntry(in: app)
+            }) else { throw Failure.signInUnavailable }
+            let result = try action.press()
+            guard result == .success || result == .cannotComplete else { throw Failure.signInUnavailable }
+            guard let opened = try await waitForForm(in: app, timeout: .seconds(12)) else {
+                if try app.windows().contains(where: { !$0.sheets.isEmpty }) { throw Failure.manualSignIn }
+                throw Failure.signInUnavailable
+            }
+            return opened
         case .welcome:
             throw Failure.storeWelcome
         }
     }
 
-    private enum Entry {
-        case signedIn(Element), form(Form), signIn(Element), welcome
+    private static func waitForSessionChange(
+        in app: Element, currentLogin: String?, target: String,
+        bringStoreForward: @MainActor @Sendable () async throws -> Void,
+        consumeConfirmation: @MainActor @Sendable () -> Bool,
+        update: @MainActor @Sendable (Stage) -> Void
+    ) async throws -> Entry {
+        await update(.waitingForSignOut(currentLogin))
+        logger.notice("Waiting for sign-out confirmation or an App Store session change")
+        var sentSignOut = false
+        let next: Entry? = try await waitFor(timeout: .seconds(120), interval: .milliseconds(400)) {
+            guard let entry = try discoverEntry(in: app) else { return nil }
+            guard case .signedIn = entry, !entry.isSignedIn(as: target) else { return entry }
+            if !sentSignOut, let currentLogin, await consumeConfirmation() {
+                await update(.signingOut)
+                try await bringStoreForward()
+                try raiseStorefront(in: app)
+                guard let action = try await waitFor(timeout: .seconds(5), {
+                    let windows = openWindows(try app.windows())
+                    guard let liveLogin = signedInIdentifier(in: windows), sameLogin(liveLogin, currentLogin),
+                          !sameLogin(liveLogin, target), windows.allSatisfy({ $0.sheets.isEmpty })
+                    else { throw Failure.signOutUnavailable }
+                    return storeMenuAction(in: app, titles: signOutTitles)
+                }) else { throw Failure.signOutUnavailable }
+                let result = try action.press()
+                guard result == .success || result == .cannotComplete else { throw Failure.signOutUnavailable }
+                sentSignOut = true
+                logger.notice("Sent user-confirmed App Store sign-out")
+            }
+            return nil
+        }
+        guard let next else { throw Failure.waitingForSignOut }
+        return next
     }
 
-    private static func discoverEntry(in app: Element) -> Entry? {
-        let windows = openWindows(in: app)
+    private static func raiseStorefront(in app: Element) throws {
+        let windows = openWindows(try app.windows())
+        guard windows.allSatisfy({ $0.sheets.isEmpty }),
+              let storefront = one(windows.filter { $0.children.contains { $0.role == kAXSplitGroupRole } })
+        else { return }
+        try Task.checkCancellation()
+        _ = AXUIElementPerformAction(storefront.raw, kAXRaiseAction as CFString)
+    }
+
+    private static func readSignedInIdentifier(in app: Element) async throws -> String? {
+        guard let item = menuItems(in: app, menuTitles: ["App Store"]).first(where: {
+            $0.enabled == true && settingsWindowTitles.contains(normalizedTitle($0.title))
+        }) else { return nil }
+        let result = try item.press()
+        guard result == .success || result == .cannotComplete else { return nil }
+        return try await waitFor(timeout: .seconds(3)) {
+            signedInIdentifier(in: openWindows(try app.windows()))
+        }
+    }
+
+    private enum Entry {
+        case signedIn(String?), form(Form), signIn, welcome
+
+        func isSignedIn(as login: String) -> Bool {
+            guard case .signedIn(let identifier?) = self else { return false }
+            return sameLogin(identifier, login)
+        }
+    }
+
+    private static func discoverEntry(in app: Element) throws -> Entry? {
+        let windows = openWindows(try app.windows())
         guard !windows.isEmpty else { return nil }
-        let sheets = windows.flatMap(\.sheets)
+        let sheets = windows.flatMap { $0.nestedSheets(depth: 4) }
         if sheets.flatMap(\.children).contains(where: { $0.identifier == "AppStore.onboarding.continueButton" }) {
             return .welcome
         }
-        if let signOut = storeMenuAction(in: app, titles: signOutTitles) { return .signedIn(signOut) }
+        if storeMenuItem(in: app, titles: signOutTitles) != nil {
+            return .signedIn(signedInIdentifier(in: windows))
+        }
         if let existing = form(in: app) { return .form(existing) }
-        return signInEntry(in: app).map(Entry.signIn)
+        return signInEntry(in: app, requireEnabled: false) == nil ? nil : .signIn
     }
 
-    private static func hasOpenWindow(in app: Element) -> Bool { !openWindows(in: app).isEmpty }
-
-    private static func openWindows(in app: Element) -> [Element] {
-        app.elements(kAXWindowsAttribute).filter { $0.role == kAXWindowRole && $0.minimized != true }
+    private static func openWindows(_ windows: [Element]) -> [Element] {
+        windows.filter { $0.role == kAXWindowRole && $0.minimized != true }
     }
 
-    private static func openSignIn(_ action: Element, in app: Element) async throws -> Form {
-        guard action.press() == .success,
-              let opened = try await waitFor(timeout: .seconds(8), { form(in: app) })
-        else { throw Failure.signInUnavailable }
-        return opened
+    private static let settingsWindowTitles = ["设置", "設定", "偏好设置", "偏好設定", "Settings", "Preferences",
+                                               "App Store 设置", "App Store 設定", "App Store Settings"]
+
+    private static func normalizedTitle(_ title: String) -> String {
+        title.replacingOccurrences(of: "\u{00a0}", with: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
     }
 
-    private static func waitForSignedOut(in app: Element) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(12)
-        var signedOutSince: ContinuousClock.Instant?
-        repeat {
-            try Task.checkCancellation()
-            if storeMenuAction(in: app, titles: signOutTitles) == nil,
-               signInEntry(in: app) != nil {
-                let now = clock.now
-                if let since = signedOutSince {
-                    if now - since >= .seconds(1) { return }
-                } else {
-                    signedOutSince = now
-                }
-            } else {
-                signedOutSince = nil
-            }
-            try await Task.sleep(for: .milliseconds(200))
-        } while clock.now < deadline
-        logger.notice("Timed out waiting for a stable signed-out state")
-        throw Failure.signOutDidNotSettle
+    private static func signedInIdentifier(in windows: [Element]) -> String? {
+        // Only read the explicit session label in App Store settings. The sidebar shows a display name.
+        let settings = windows.filter { settingsWindowTitles.contains(normalizedTitle($0.title)) }
+        let labels = settings.flatMap { staticText(in: $0.descendants(depth: 6)) }
+        return one(Array(Set(labels.compactMap(sessionIdentifier))))
+    }
+
+    static func sessionIdentifier(_ label: String) -> String? {
+        let normalized = label.replacingOccurrences(of: "\u{00a0}", with: " ")
+        let formats = [
+            ("你在App Store中以", "身份登录。"),
+            ("你已在App Store中以", "的身分登入。"),
+            ("You’re signed in as ", " in the App Store."),
+            ("You're signed in as ", " in the App Store.")
+        ]
+        for (prefix, suffix) in formats where normalized.hasPrefix(prefix) && normalized.hasSuffix(suffix) {
+            let identifier = String(normalized.dropFirst(prefix.count).dropLast(suffix.count))
+            if loginKey(identifier) != nil { return identifier }
+        }
+        return nil
+    }
+
+    static func sameLogin(_ first: String, _ second: String) -> Bool {
+        guard let key = loginKey(first) else { return false }
+        return key == loginKey(second)
+    }
+
+    private static func loginKey(_ value: String) -> String? {
+        let login = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if login.wholeMatch(of: /[^\s@*•…]+@[^\s@*•…]+\.[^\s@*•…]+/) != nil { return login.lowercased() }
+        let number = login.filter { !$0.isWhitespace && !"-().".contains($0) }
+        if number.wholeMatch(of: /\+[1-9][0-9]{6,14}/) != nil { return number }
+        return nil
     }
 
     private static let signInTitles = ["登录", "登入", "Sign In"]
     private static let signOutTitles = ["退出登录", "退出登入", "登出", "Sign Out"]
 
-    private static func signInEntry(in app: Element) -> Element? {
+    private static func signInEntry(in app: Element, requireEnabled: Bool = true) -> Element? {
         let sheets = app.elements(kAXWindowsAttribute).flatMap(\.sheets)
-        if sheets.isEmpty { return storeMenuAction(in: app, titles: signInTitles) }
+        if sheets.isEmpty {
+            return requireEnabled ? storeMenuAction(in: app, titles: signInTitles)
+                : storeMenuItem(in: app, titles: signInTitles)
+        }
         guard sheets.count == 1, let sheet = sheets.first, sheet.sheets.isEmpty else { return nil }
         return one(sheet.descendants(depth: 8).filter {
-            $0.role == kAXButtonRole && $0.identifier == "AppStore.account.AppleAccountSignIn" && $0.enabled == true
+            $0.role == kAXButtonRole && $0.identifier == "AppStore.account.AppleAccountSignIn"
+                && (!requireEnabled || $0.enabled == true)
         })
     }
 
     private static func storeMenuAction(in app: Element, titles: [String]) -> Element? {
-        guard let bar: AXUIElement = app.attribute(kAXMenuBarAttribute),
-              let store = one(Element(bar).children.filter { $0.role == kAXMenuBarItemRole && ["商店", "Store"].contains($0.title) })
-        else { return nil }
-        return one(store.children.flatMap(\.children).filter {
-            let title = $0.title.trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
-            return $0.role == kAXMenuItemRole && $0.enabled == true && titles.contains(title)
-        })
+        guard let item = storeMenuItem(in: app, titles: titles), item.enabled == true else { return nil }
+        return item
     }
 
-    private static func waitForForm(in app: Element, matching: (Form) -> Bool = { _ in true }) async throws -> Form? {
-        try await waitFor {
+    private static func storeMenuItem(in app: Element, titles: [String]) -> Element? {
+        one(menuItems(in: app, menuTitles: ["商店", "Store"]).filter { titles.contains(normalizedTitle($0.title)) })
+    }
+
+    private static func menuItems(in app: Element, menuTitles: [String]) -> [Element] {
+        guard let bar: AXUIElement = app.attribute(kAXMenuBarAttribute),
+              let menu = one(Element(bar).children.filter { $0.role == kAXMenuBarItemRole && menuTitles.contains($0.title) })
+        else { return [] }
+        return menu.children.flatMap(\.children).filter { $0.role == kAXMenuItemRole }
+    }
+
+    private static func waitForForm(in app: Element, timeout: Duration = .seconds(4),
+                                    matching: (Form) -> Bool = { _ in true }) async throws -> Form? {
+        try await waitFor(timeout: timeout) {
+            _ = try app.windows()
             guard let current = form(in: app), matching(current) else { return nil }
             return current
         }
     }
 
-    private static func waitFor<Value>(timeout: Duration = .seconds(4), _ read: () -> Value?) async throws -> Value? {
+    private static func waitFor<Value>(timeout: Duration, interval: Duration = .milliseconds(100),
+                                       _ read: () async throws -> Value?) async throws -> Value? {
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         repeat {
             try Task.checkCancellation()
-            if let value = read() { return value }
-            try await Task.sleep(for: .milliseconds(100))
+            if let value = try await read() {
+                try Task.checkCancellation()
+                return value
+            }
+            try await Task.sleep(for: interval)
         } while clock.now < deadline
         return nil
     }
@@ -436,6 +636,20 @@ enum AppStoreLogin {
             return nodes.map(Element.init)
         }
 
+        func windows() throws -> [Element] {
+            var value: CFTypeRef?
+            let result = AXUIElementCopyAttributeValue(raw, kAXWindowsAttribute as CFString, &value)
+            try Self.checkAccess(result)
+            return (value as? [AXUIElement] ?? []).map(Element.init)
+        }
+
+        private static func checkAccess(_ result: AXError) throws {
+            if result == .apiDisabled {
+                logger.notice("The system denied accessibility messaging to App Store")
+                throw Failure.accessibility
+            }
+        }
+
         func text(_ name: String) -> String? { attribute(name) }
         var title: String { text(kAXTitleAttribute) ?? "" }
         var role: String? { text(kAXRoleAttribute) }
@@ -456,13 +670,44 @@ enum AppStoreLogin {
             [self] + (depth > 0 ? children.prefix(30).flatMap { $0.descendants(depth: depth - 1) } : [])
         }
 
-        func press() -> AXError { AXUIElementPerformAction(raw, kAXPressAction as CFString) }
+        func press() throws -> AXError {
+            try Task.checkCancellation()
+            let result = AXUIElementPerformAction(raw, kAXPressAction as CFString)
+            try Self.checkAccess(result)
+            if result != .success { logger.notice("App Store AXPress returned \(result.rawValue)") }
+            return result
+        }
 
-        func setValue(_ value: String) -> Bool {
+        func setValue(_ value: String) throws -> Bool {
+            let result = try writeValue(value)
+            return result == .success || result == .cannotComplete
+        }
+
+        func writePassword(_ value: String) throws -> AXError {
+            try writeValue(value)
+        }
+
+        func clearPasswordAfterFailure(ifStillOwned: @escaping () -> Bool) throws -> Bool {
+            try writeValue("", clearance: ifStillOwned) == .success
+        }
+
+        private func writeValue(_ value: String, clearance: (() -> Bool)? = nil) throws -> AXError {
+            if clearance == nil { try Task.checkCancellation() }
             var writable = DarwinBoolean(false)
             let key = kAXValueAttribute as CFString
-            return AXUIElementIsAttributeSettable(raw, key, &writable) == .success && writable.boolValue &&
-                AXUIElementSetAttributeValue(raw, key, value as CFString) == .success
+            let check = AXUIElementIsAttributeSettable(raw, key, &writable)
+            try Self.checkAccess(check)
+            guard check == .success, writable.boolValue else { return .failure }
+            if let clearance {
+                guard clearance() else { return .failure }
+            } else {
+                try Task.checkCancellation()
+            }
+            let result = AXUIElementSetAttributeValue(raw, key, value as CFString)
+            try Self.checkAccess(result)
+            if result != .success { logger.notice("App Store AXSetValue returned \(result.rawValue)") }
+            // A timed-out write can still complete in App Store. Every filling step verifies the value before advancing.
+            return result
         }
     }
 }

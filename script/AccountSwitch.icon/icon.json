@@ -1,0 +1,115 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.085,0.355,0.89,1.00000"
+  },
+  "groups": [
+    {
+      "name": "Profiles",
+      "layers": [
+        {
+          "image-name": "Current.svg",
+          "name": "Current",
+          "fill-specializations": [
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "image-name": "Previous.svg",
+          "name": "Previous",
+          "fill-specializations": [
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ],
+          "opacity": 0.52
+        }
+      ],
+      "opacity": 1,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.18
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.1
+      }
+    },
+    {
+      "name": "Active",
+      "layers": [
+        {
+          "image-name": "Active.svg",
+          "name": "Active"
+        }
+      ],
+      "opacity": 0.94,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.62
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.24
+      }
+    },
+    {
+      "name": "Store",
+      "layers": [
+        {
+          "image-name": "Store.svg",
+          "name": "Store",
+          "fill-specializations": [
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "opacity": 1,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.18
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.1
+      }
+    },
+    {
+      "name": "Standby",
+      "layers": [
+        {
+          "image-name": "Standby.svg",
+          "name": "Standby"
+        }
+      ],
+      "opacity": 1,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.48
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

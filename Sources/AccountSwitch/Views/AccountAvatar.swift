@@ -16,11 +16,23 @@ struct AccountAvatar: View {
                     .scaledToFill()
             } else if let emoji = profile.avatarEmoji {
                 Text(emoji).font(.system(size: size * 0.58))
-            } else if !profile.region.isEmpty,
-                      let code = profile.regionCode ?? StorefrontCatalog.shared.regionCode(for: profile.region) {
-                Text(code)
-                    .font(.system(size: size * 0.38, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.accentColor)
+            } else if !profile.normalized.name.isEmpty {
+                let letters = String(profile.normalized.name.prefix(2))
+                let palette: [Color] = [.blue, .orange, .purple, .teal, .pink, .indigo]
+                let tint = palette[Int(profile.id.uuid.15) % palette.count]
+                Circle().fill(LinearGradient(colors: [tint.opacity(0.68), tint],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                Circle().fill(.black.opacity(0.12))
+                Ellipse().fill(.white.opacity(0.14))
+                    .frame(width: size * 1.5, height: size * 0.65)
+                    .offset(x: size * 0.2, y: size * 0.53)
+                Text(letters)
+                    .font(.system(size: size * (letters.count == 1 ? 0.46 : 0.33), weight: .semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.18), radius: 1, y: 1)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
+                    .frame(width: size * 0.85)
             } else {
                 Image(systemName: "person.fill").foregroundStyle(Color.accentColor)
             }

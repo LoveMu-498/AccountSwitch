@@ -5,37 +5,40 @@ struct StorefrontPicker: View {
     @Binding var regionCode: String?
     private let catalog = StorefrontCatalog.shared
     @State private var expanded = false
+    @State private var options = StorefrontCatalog.shared.regions
     @State private var query = ""
-    @FocusState private var searching: Bool
+    let focused: FocusState<AccountEditor.Field?>.Binding
 
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var matches: [StorefrontRegion] {
         let term = searchTerm
-        guard !term.isEmpty else { return catalog.regions }
-        let matching = catalog.regions.filter { $0.matches(term) }
+        guard !term.isEmpty else { return options }
+        let matching = options.filter { $0.matches(term) }
         return matching.filter { $0.isExactMatch(term) } + matching.filter { !$0.isExactMatch(term) }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
-                query = ""
+                if !expanded {
+                    options = catalog.regions
+                    query = ""
+                }
                 expanded.toggle()
             } label: {
                 HStack(spacing: 9) {
+                    Text("国家与地区").fontWeight(.medium).fixedSize()
+                    Spacer()
                     StorefrontFlag(code: regionCode ?? catalog.regionCode(for: region))
-                    Text(region.isEmpty ? "选择国家与地区" : region)
+                    Text(region.isEmpty ? "可选" : region)
                         .foregroundStyle(region.isEmpty ? .secondary : .primary)
                         .lineLimit(1)
-                    Spacer()
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 7))
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -43,7 +46,7 @@ struct StorefrontPicker: View {
             .accessibilityValue(region.isEmpty ? "未选择" : region)
             .accessibilityHint(expanded ? "收起地区列表" : "展开地区列表")
 
-            if expanded {
+            ExpandingPanel(expanded: expanded) {
                 searchPanel
                     .background(.background, in: RoundedRectangle(cornerRadius: 8))
                     .overlay {
@@ -51,18 +54,26 @@ struct StorefrontPicker: View {
                             .strokeBorder(.quaternary)
                             .allowsHitTesting(false)
                     }
-                    .task {
-                        searching = true
-                        await catalog.refreshIfNeeded()
-                    }
                     .onExitCommand { expanded = false }
             }
+        }
+        .task(id: expanded) {
+            guard expanded else {
+                if focused.wrappedValue == .region { focused.wrappedValue = nil }
+                return
+            }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            focused.wrappedValue = .region
+            await catalog.refreshIfNeeded()
+            if options.isEmpty { options = catalog.regions }
         }
     }
 
     private var searchPanel: some View {
         let term = searchTerm
         let results = matches
+        let selectedCode = regionCode ?? catalog.regionCode(for: region)
         let hasExactMatch = results.contains { $0.isExactMatch(term) }
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -70,7 +81,7 @@ struct StorefrontPicker: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索地区或输入自定义名称", text: $query)
                     .textFieldStyle(.plain)
-                    .focused($searching)
+                    .focused(focused, equals: .region)
                     .onSubmit {
                         let exact = results.filter { $0.isExactMatch(term) }
                         if exact.count == 1, let item = exact.first { select(item.name, code: item.code) }
@@ -88,51 +99,58 @@ struct StorefrontPicker: View {
             .padding(12)
             Divider()
 
-            if results.isEmpty {
-                Text(term.isEmpty ? "国家与地区列表不可用" : "没有匹配的国家或地区")
-                    .foregroundStyle(.secondary)
-                    .padding(12)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 1) {
-                        ForEach(results) { option in
-                            let selected = (regionCode != nil && regionCode == option.code) || region == option.name
-                            Button {
-                                select(option.name, code: option.code)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    StorefrontFlag(code: option.code)
-                                    Text(option.name).lineLimit(1)
-                                    Spacer()
-                                    if let code = option.code {
-                                        Text(code).font(.caption.monospaced()).foregroundStyle(.secondary)
+            Group {
+                if results.isEmpty {
+                    Text(term.isEmpty ? "国家与地区列表不可用" : "没有匹配的国家或地区")
+                        .foregroundStyle(.secondary)
+                        .padding(12)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 1) {
+                            ForEach(results) { option in
+                                let selected = (selectedCode != nil && selectedCode == option.code) || region == option.name
+                                Button {
+                                    select(option.name, code: option.code)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        StorefrontFlag(code: option.code)
+                                        Text(option.name).lineLimit(1)
+                                        Spacer()
+                                        if let code = option.code {
+                                            Text(code).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                        }
+                                        if selected {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Color.accentColor)
+                                                .accessibilityHidden(true)
+                                        }
                                     }
-                                    if selected {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Color.accentColor)
-                                            .accessibilityHidden(true)
-                                    }
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 28)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
+                        .padding(5)
                     }
-                    .padding(5)
+                    .id(term)
                 }
-                .frame(height: min(186, CGFloat(results.count) * 28 + 10))
             }
+            .frame(height: 155, alignment: .top)
 
-            if !term.isEmpty && !hasExactMatch {
-                Divider()
-                optionButton("使用自定义地区「\(term)」", icon: "pencil.line") { select(term, code: nil) }
-            } else if term.isEmpty && !region.isEmpty {
-                Divider()
-                optionButton("清除地区", icon: "xmark.circle") { select("", code: nil) }
+            Divider()
+            Group {
+                if !term.isEmpty && !hasExactMatch {
+                    optionButton("使用自定义地区「\(term)」", icon: "pencil.line") { select(term, code: nil) }
+                } else if term.isEmpty && !region.isEmpty {
+                    optionButton("清除地区", icon: "xmark.circle") { select("", code: nil) }
+                } else {
+                    Text("\(results.count) 个地区").foregroundStyle(.secondary).padding(.horizontal, 11)
+                }
             }
+            .frame(height: 34)
         }
     }
 
@@ -141,7 +159,7 @@ struct StorefrontPicker: View {
             Label(title, systemImage: icon)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(11)
+                .padding(.horizontal, 11).frame(height: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

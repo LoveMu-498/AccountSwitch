@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct AccountEditor: View {
     @Environment(AccountAuthorization.self) private var authorization
+    @AppStorage(AccountPreferences.verifyActions) private var verifyActions = true
     @Environment(\.dismiss) private var dismiss
     @State private var draft: AccountProfile
     private let original: AccountProfile?
@@ -21,7 +22,7 @@ struct AccountEditor: View {
     @State private var avatarProviderProgress: Progress?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum Field { case name, login }
+    enum Field { case name, login, region, surgePolicy }
 
     private struct AvatarCropRequest {
         let id = UUID()
@@ -167,57 +168,64 @@ struct AccountEditor: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 11) {
-                Button(action: toggleAvatarPicker) { AccountAvatar(profile: draft) }
-                    .buttonStyle(.plain)
-                    .contentShape(Circle())
-                    .accessibilityLabel("头像")
-                    .accessibilityHint("更换头像")
-                    .accessibilityValue(choosingAvatar ? "已展开" : "已收起")
-                Text(original == nil ? "添加账号" : "编辑账号").font(.title3.weight(.semibold))
-                Spacer(minLength: 8)
-                Button("更换头像", systemImage: "face.smiling", action: toggleAvatarPicker)
-                    .accessibilityValue(choosingAvatar ? "已展开" : "已收起")
-                Image(systemName: "tray.and.arrow.down")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
-                    .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 7))
-                    .help("将图片拖到此窗口以更换头像")
-                    .accessibilityHidden(true)
-            }
-            if choosingAvatar {
-                AccountAvatarPicker(profile: $draft, isExpanded: $choosingAvatar,
-                                    chooseImage: { pickingImage = true }, editImage: editCurrentAvatar)
-                    .disabled(avatarImportID != nil)
-            }
-
-            VStack(alignment: .leading, spacing: 14) {
-                field("别名", example: "例如：个人", icon: "person", value: $draft.name, focus: .name)
-                field("登录邮箱或手机号", example: "name@example.com", icon: AccountProfile.loginIcon(for: draft.login),
-                      value: $draft.login, focus: .login)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text("国家与地区").fontWeight(.medium)
-                        Text("可选").font(.caption).foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                Text(original == nil ? "添加账号" : "编辑账号")
+                    .font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.bottom, 12)
+                Button(action: toggleAvatarPicker) {
+                    VStack(spacing: 6) {
+                        AccountAvatar(profile: draft, size: 68)
+                        Text("更换头像").font(.callout.weight(.medium)).foregroundStyle(Color.accentColor)
                     }
-                    StorefrontPicker(region: $draft.region, regionCode: $draft.regionCode)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("选择头像或将图片拖到窗口")
+                .accessibilityLabel("更换头像")
+                .accessibilityValue(choosingAvatar ? "已展开" : "已收起")
+                ExpandingPanel(expanded: choosingAvatar) {
+                    AccountAvatarPicker(profile: $draft, isExpanded: $choosingAvatar,
+                                        chooseImage: { pickingImage = true }, editImage: editCurrentAvatar)
+                        .disabled(avatarImportID != nil)
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(spacing: 0) {
+                    field("别名", example: "例如：个人", value: $draft.name, focus: .name)
+                    Divider()
+                    field("登录邮箱或手机号", example: "name@example.com", value: $draft.login, focus: .login)
+                    Divider()
+                    StorefrontPicker(region: $draft.region, regionCode: $draft.regionCode, focused: $focused)
+                    Divider()
+                    field("Surge 备用策略", example: "可选，填入策略名称",
+                          value: Binding(get: { draft.surgePolicy ?? "" }, set: { draft.surgePolicy = $0 }),
+                          focus: .surgePolicy)
+                }
+                .padding(.horizontal, 13)
+                .background(.quaternary.opacity(0.36), in: RoundedRectangle(cornerRadius: 14))
+                Text("当前线路连不上 Apple 认证服务时，临时使用此策略。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
             }
             if let errorMessage {
                 errorLabel(errorMessage)
             }
             Divider()
             HStack(spacing: 8) {
-                if original != nil {
+                if let original {
+                    let waiting = authorization.activeAction == .removeAccount(original.id)
                     Button(role: .destructive) { confirmingRemoval = true } label: {
-                        Label("移除账号…", systemImage: "trash")
+                        AccountActionLabel(title: waiting ? "等待验证…" : "移除账号…",
+                                           icon: waiting ? authorization.verificationIcon : "trash",
+                                           isWorking: waiting)
                     }
                     .popover(isPresented: $confirmingRemoval) {
-                        if let original {
-                            ActionConfirmation(title: "移除「\(original.displayName)」？",
-                                               message: "账号将移到「最近移除」，可恢复账号和已保存的密码。",
-                                               actionTitle: "移除", destructive: true, action: remove)
-                        }
+                        ActionConfirmation(title: "移除「\(original.displayName)」？",
+                                           message: "账号将移到「最近移除」，可恢复账号和已保存的密码。",
+                                           actionTitle: verifyActions ? "验证并移除" : "移除", destructive: true,
+                                           verificationIcon: verifyActions ? authorization.verificationIcon : nil, action: remove)
                     }
                 }
                 Spacer()
@@ -226,7 +234,15 @@ struct AccountEditor: View {
                     Button("仅保存账号") { save(setPassword: false) }
                         .disabled(!draft.canSave)
                 }
-                Button(original == nil ? "保存并设置密码" : "保存") { save(setPassword: original == nil) }
+                Button {
+                    save(setPassword: original == nil)
+                } label: {
+                    if original == nil {
+                        Label("保存并设置密码…", systemImage: "key")
+                    } else {
+                        Text("保存")
+                    }
+                }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!draft.canSave)
@@ -234,7 +250,7 @@ struct AccountEditor: View {
         }
         .padding(22)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: draft.canSave)
-        .defaultFocus($focused, original == nil ? .name : .login)
+        .onAppear { focused = original == nil ? .name : .login }
         .disabled(authorization.isAuthenticating)
         .interactiveDismissDisabled(authorization.isAuthenticating)
     }
@@ -244,6 +260,11 @@ struct AccountEditor: View {
     }
 
     private func save(setPassword: Bool) {
+        if let policy = draft.normalized.surgePolicy, !SurgeAuthenticationRoute.acceptsPolicy(policy) {
+            errorMessage = "Surge 策略名称最多 200 个字符，不能包含逗号、井号、换行或其他控制字符。"
+            focused = .surgePolicy
+            return
+        }
         do {
             try store.save(draft)
             onSave(draft.normalized, setPassword)
@@ -257,7 +278,8 @@ struct AccountEditor: View {
         guard let original else { return }
         Task {
             do {
-                guard try await authorization.verify("将「\(original.displayName)」移到最近移除。") else { return }
+                guard try await authorization.verify(.removeAccount(original.id),
+                    reason: "将「\(original.displayName)」移到最近移除。") else { return }
                 if try store.remove(original) { onRemove(original) }
                 dismiss()
             } catch {
@@ -266,22 +288,19 @@ struct AccountEditor: View {
         }
     }
 
-    private func field(_ title: String, example: String, icon: String, value: Binding<String>, focus: Field) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).fontWeight(.medium)
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField(title, text: value, prompt: Text(example))
-                    .labelsHidden()
-                    .accessibilityLabel(Text(title))
-                    .textFieldStyle(.plain)
-                    .focused($focused, equals: focus)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 7))
+    private func field(_ title: String, example: String, value: Binding<String>, focus: Field) -> some View {
+        HStack(spacing: 12) {
+            Text(title).fontWeight(.medium).fixedSize()
+            TextField(title, text: value, prompt: Text(example))
+                .labelsHidden()
+                .accessibilityLabel(Text(title))
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.trailing)
+                .focused($focused, equals: focus)
+        }
+        .frame(minHeight: 44)
+        .overlay(alignment: .bottom) {
+            if focused == focus { Rectangle().fill(Color.accentColor).frame(height: 2) }
         }
     }
 }

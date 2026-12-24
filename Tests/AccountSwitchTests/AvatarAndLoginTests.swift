@@ -5,6 +5,17 @@ import UniformTypeIdentifiers
 @testable import AccountSwitch
 
 struct AvatarAndLoginTests {
+    @Test func profileSearchUsesIdentityAndRegionOnly() {
+        let profile = AccountProfile(name: "工作账号", region: "日本", regionCode: "JP",
+                                     surgePolicy: "Fallback", login: "Work@example.com")
+        for query in ["工作", " 日本 ", "jp", "work@", "  "] {
+            #expect(profile.matchesSearch(query))
+        }
+        #expect(!profile.matchesSearch("Fallback"))
+        #expect(!profile.matchesSearch("美国"))
+        #expect(AccountProfile(name: "旧档案").matchesSearch("旧"))
+    }
+
     @Test func thumbnailDownsamplesARegularImage() throws {
         let thumbnail = try AvatarImageLoader.thumbnail(from: png(width: 1800, height: 60))
         #expect(thumbnail.width == 1200)
@@ -86,6 +97,59 @@ struct AvatarAndLoginTests {
         #expect(AppStoreLogin.passwordFieldValue(nativeMask + "\u{F79A}", written: written) == .differentLengthMask)
         #expect(!AppStoreLogin.canClearPassword(.unreadable, inputUnchanged: true))
         #expect(!AppStoreLogin.canClearPassword(.changed, inputUnchanged: true))
+    }
+
+    @Test func cleanupAfterCancellationCanClearOnlyTheVerifiedOriginalField() async {
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            #expect(Task.isCancelled)
+            var writes = 0
+            let clear = { () -> Bool in
+                writes += 1
+                return true
+            }
+            #expect(AppStoreLogin.finishPasswordCleanup(
+                sameForm: true, value: .autofilled, inputUnchanged: true, clearAndConfirm: clear))
+            #expect(!AppStoreLogin.finishPasswordCleanup(
+                sameForm: false, value: .autofilled, inputUnchanged: true, clearAndConfirm: clear))
+            #expect(!AppStoreLogin.finishPasswordCleanup(
+                sameForm: true, value: .matchingMask, inputUnchanged: false, clearAndConfirm: clear))
+            #expect(!AppStoreLogin.finishPasswordCleanup(
+                sameForm: true, value: .unreadable, inputUnchanged: true, clearAndConfirm: clear))
+            #expect(AppStoreLogin.finishPasswordCleanup(
+                sameForm: true, value: .changed, inputUnchanged: false, clearAndConfirm: clear))
+            #expect(writes == 1)
+        }.value
+    }
+
+    @Test func aTimedOutWriteOrUnconfirmedClearMustNotBeReportedAsClear() {
+        #expect(!AppStoreLogin.finishPasswordCleanup(
+            sameForm: true, value: .empty, inputUnchanged: true, writeUnconfirmed: true, clearAndConfirm: { false }))
+        #expect(!AppStoreLogin.finishPasswordCleanup(
+            sameForm: true, value: .autofilled, inputUnchanged: true, clearAndConfirm: { false }))
+        #expect(AppStoreLogin.finishPasswordCleanup(
+            sameForm: true, value: .empty, inputUnchanged: true, clearAndConfirm: { false }))
+    }
+
+    @Test func detectsTheSameLoginFromAnExplicitAppStoreSessionLabel() throws {
+        let email = try #require(AppStoreLogin.sessionIdentifier(
+            "你在App\u{00a0}Store中以Selected@Example.com身份登录。"
+        ))
+        #expect(AppStoreLogin.sameLogin(email, "selected@example.com"))
+        #expect(!AppStoreLogin.sameLogin(email, "other@example.com"))
+
+        let phone = try #require(AppStoreLogin.sessionIdentifier(
+            "You’re signed in as +1 (555) 010-0100 in the App\u{00a0}Store."
+        ))
+        #expect(AppStoreLogin.sameLogin(phone, "+15550100100"))
+        #expect(!AppStoreLogin.sameLogin(phone, "5550100100"))
+    }
+
+    @Test func aNameOrMaskedIdentifierIsNotProofOfTheSignedInAccount() {
+        for text in ["selected@example.com", "你在App Store中以昵称身份登录。",
+                     "你已在App Store中以s••••@example.com的身分登入。"] {
+            #expect(AppStoreLogin.sessionIdentifier(text) == nil)
+        }
     }
 
     private func png(width: Int, height: Int) throws -> Data {

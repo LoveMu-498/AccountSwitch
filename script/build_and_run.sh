@@ -24,6 +24,12 @@ binary="$app/Contents/MacOS/AccountSwitch"
 swift build -c "$configuration"
 build_binary="$(swift build -c "$configuration" --show-bin-path)/AccountSwitch"
 
+icons="$PWD/dist/icon-assets"
+mkdir -p "$icons"
+xcrun actool script/AccountSwitch.icon --compile "$icons" \
+    --platform macosx --minimum-deployment-target 14.0 --app-icon AccountSwitch \
+    --output-partial-info-plist "$PWD/dist/icon-info.plist"
+
 if [[ "$mode" != --package ]] && pgrep -x AccountSwitch >/dev/null; then
     pkill -TERM -x AccountSwitch
     for attempt in {1..20}; do
@@ -39,7 +45,7 @@ fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -f "$build_binary" "$binary"
 cp -f script/Info.plist "$app/Contents/Info.plist"
-cp -f script/AccountSwitch.icns "$app/Contents/Resources/AccountSwitch.icns"
+cp -f "$icons/AccountSwitch.icns" "$icons/Assets.car" "$app/Contents/Resources/"
 cp -f Sources/AccountSwitch/Resources/Storefronts.json "$app/Contents/Resources/Storefronts.json"
 cp -f LICENSE NOTICE "$app/Contents/Resources/"
 if [[ "$mode" == --package ]]; then

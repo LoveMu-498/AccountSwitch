@@ -5,7 +5,7 @@ import SwiftUI
 struct AccountSwitchApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AccountSwitchDelegate
     @State private var accounts = AccountStore()
-    @State private var handoff = AppStoreHandoff()
+    @State private var handoff = AppStoreHandoff(notify: { $0.play() })
     @State private var authorization = AccountAuthorization()
     @State private var showsPreferences = false
     @AppStorage(AccountPreferences.showMenuBar) private var showMenuBar = false
@@ -17,7 +17,7 @@ struct AccountSwitchApp: App {
             AccountsWindow(store: accounts, handoff: handoff, delegate: delegate, showsPreferences: $showsPreferences)
                 .environment(authorization)
         }
-        .defaultSize(width: 660, height: 380)
+        .defaultSize(width: 688, height: 420)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("设置…") {
@@ -26,6 +26,14 @@ struct AccountSwitchApp: App {
                     NSApp.activate()
                 }
                 .keyboardShortcut(",")
+                Button("停止切换…") {
+                    showsPreferences = false
+                    delegate.openAccountsWindow?()
+                    NSApp.activate()
+                    handoff.stopConfirmationRequested = true
+                }
+                    .keyboardShortcut(".", modifiers: .command)
+                    .disabled(handoff.switchingProfileID == nil)
             }
         }
 
@@ -40,6 +48,10 @@ struct AccountSwitchApp: App {
 @MainActor
 final class AccountSwitchDelegate: NSObject, NSApplicationDelegate {
     var openAccountsWindow: (() -> Void)?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { await SurgeAuthenticationRoute.shared.recover() }
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
